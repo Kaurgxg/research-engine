@@ -27,12 +27,13 @@ async def ingest(ctx):
         url = await ctx.pool.fetchval("SELECT url FROM sources WHERE id=$1", sid)
         await ctx.charge("fetches")
         text = fixtures.fetch(url)
-        await ctx.pool.execute("UPDATE sources SET content_hash=$2, status='fetched', fetched_at=now() WHERE id=$1",
-                               sid, hashlib.sha256(text.encode()).hexdigest())
-        for pos, piece in enumerate(chunk_text(text)):
-            cid = await ctx.pool.fetchval(
-                "INSERT INTO chunks(source_id,position,text) VALUES($1,$2,$3) "
-                "ON CONFLICT (source_id,position) DO UPDATE SET text=EXCLUDED.text RETURNING id", sid, pos, piece)
-            chunk_ids.append(str(cid))
+        async with ctx.fenced_tx() as c:
+            await c.execute("UPDATE sources SET content_hash=$2, status='fetched', fetched_at=now() WHERE id=$1",
+                            sid, hashlib.sha256(text.encode()).hexdigest())
+            for pos, piece in enumerate(chunk_text(text)):
+                cid = await c.fetchval(
+                    "INSERT INTO chunks(source_id,position,text) VALUES($1,$2,$3) "
+                    "ON CONFLICT (source_id,position) DO UPDATE SET text=EXCLUDED.text RETURNING id", sid, pos, piece)
+                chunk_ids.append(str(cid))
     await ctx.emit("ingested", sources=len(source_ids), chunks=len(chunk_ids))
     return TaskResult(output={"chunk_ids": chunk_ids})

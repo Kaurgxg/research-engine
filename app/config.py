@@ -29,7 +29,8 @@ class Settings:
     worker_count: int = 2
     poll_interval: float = 0.3
     housekeeping_interval: float = 0.5
-    lease_seconds: int = 120        # a running task older than this is presumed orphaned by a crash
+    lease_seconds: int = 60         # no heartbeat for this long => owner presumed dead, task is recovered
+    heartbeat_interval: float = 20  # keep well below lease_seconds (rule of thumb: lease/3)
     task_timeout: float = 120
     retry_base: float = 2.0         # backoff = retry_base * 2**(attempt-1), jittered
     inject: list[dict] = field(default_factory=list)

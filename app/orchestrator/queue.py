@@ -1,11 +1,14 @@
 """All orchestration state transitions live here, as SQL. The LLM never decides what runs next."""
 from __future__ import annotations
 
-from ..errors import PermanentError
+from contextlib import asynccontextmanager
+
+from ..errors import LeaseLost, PermanentError
 from ..models import Budget, TaskResult
 
 CLAIM_SQL = """
 UPDATE tasks SET status='running', attempts=attempts+1, locked_by=$1, locked_at=now(),
+                 heartbeat_at=now(), lease_token=gen_random_uuid(),   -- fresh fencing token for THIS claim
                  started_at=COALESCE(started_at, now())
 WHERE id = (
   SELECT t.id FROM tasks t JOIN runs r ON r.id = t.run_id
@@ -42,11 +45,16 @@ async def claim_task(pool, worker_id: str) -> dict | None:
 
 
 async def complete_task(pool, task: dict, result: TaskResult) -> None:
-    """Mark success AND insert spawned tasks in one transaction, so a crash can't leave a half-built DAG."""
+    """Mark success AND insert spawned tasks in one transaction, so a crash can't leave a half-built DAG.
+    Fenced: the UPDATE only matches while we still hold the lease. It also takes the row lock that keeps recovery
+    out until commit. If it matches nothing we raise LeaseLost and the transaction (spawns included) rolls back."""
     async with pool.acquire() as c, c.transaction():
-        await c.execute(
-            "UPDATE tasks SET status='succeeded', output=$2, finished_at=now(), locked_by=NULL, last_error=NULL WHERE id=$1",
-            task["id"], result.output)
+        owned = await c.fetchval(
+            "UPDATE tasks SET status='succeeded', output=$2, finished_at=now(), locked_by=NULL, lease_token=NULL, "
+            "last_error=NULL WHERE id=$1 AND status='running' AND lease_token=$3 RETURNING true",
+            task["id"], result.output, task["lease_token"])
+        if not owned:
+            raise LeaseLost(f"cannot complete {task['key']!r}: lease no longer held")
         ids: dict[str, object] = {}
         for s in result.spawn:
             dep_ids = []
@@ -65,17 +73,54 @@ async def complete_task(pool, task: dict, result: TaskResult) -> None:
 
 
 async def fail_task(pool, task: dict, error: str, retry_in: float | None) -> None:
+    """Retry (retry_in seconds) or fail permanently. Fenced like complete_task: a worker that lost its lease must
+    not be able to requeue or kill a task that now belongs to someone else (raises LeaseLost)."""
     if retry_in is not None:
-        await pool.execute(
-            "UPDATE tasks SET status='pending', locked_by=NULL, last_error=$2, "
-            "available_at=now()+make_interval(secs => $3) WHERE id=$1", task["id"], error, retry_in)
+        owned = await pool.fetchval(
+            "UPDATE tasks SET status='pending', locked_by=NULL, lease_token=NULL, last_error=$3, "
+            "available_at=now()+make_interval(secs => $4) "
+            "WHERE id=$1 AND status='running' AND lease_token=$2 RETURNING true",
+            task["id"], task["lease_token"], error, retry_in)
+        if not owned:
+            raise LeaseLost(f"cannot retry {task['key']!r}: lease no longer held")
         await emit(pool, task["run_id"], task["id"], "task_retry",
                    {"attempt": task["attempts"], "error": error, "retry_in_s": round(retry_in, 2)})
     else:
-        await pool.execute(
-            "UPDATE tasks SET status='failed', locked_by=NULL, last_error=$2, finished_at=now() WHERE id=$1",
-            task["id"], error)
+        owned = await pool.fetchval(
+            "UPDATE tasks SET status='failed', locked_by=NULL, lease_token=NULL, last_error=$3, finished_at=now() "
+            "WHERE id=$1 AND status='running' AND lease_token=$2 RETURNING true",
+            task["id"], task["lease_token"], error)
+        if not owned:
+            raise LeaseLost(f"cannot fail {task['key']!r}: lease no longer held")
         await emit(pool, task["run_id"], task["id"], "task_failed", {"attempt": task["attempts"], "error": error})
+
+
+async def heartbeat(pool, task: dict) -> bool:
+    """Prove the owner is alive. False means the lease is gone (recovered, reclaimed or finished elsewhere)."""
+    return bool(await pool.fetchval(
+        "UPDATE tasks SET heartbeat_at=now() WHERE id=$1 AND status='running' AND lease_token=$2 RETURNING true",
+        task["id"], task["lease_token"]))
+
+
+@asynccontextmanager
+async def fenced_tx(pool, task: dict):
+    """A transaction whose writes commit only if the caller still owns the lease.
+
+    The first statement takes a SHARE row lock on the task row *and* checks ownership. While we hold it:
+      * recovery (FOR UPDATE SKIP LOCKED) skips the task instead of reclaiming it, and
+      * complete/fail/heartbeat UPDATEs on the row wait for our commit.
+    If recovery got the row first, this statement waits for it, re-evaluates the WHERE against the new row version
+    (READ COMMITTED) and finds the token gone -> LeaseLost. So all committed writes of attempt k precede the claim
+    of attempt k+1, and none follow it. FOR SHARE is required: FOR KEY SHARE does not conflict with a plain UPDATE.
+    Keep these transactions short: they delay heartbeats and recovery of this one task while open."""
+    async with pool.acquire() as c:
+        async with c.transaction():
+            held = await c.fetchval(
+                "SELECT true FROM tasks WHERE id=$1 AND status='running' AND lease_token=$2 FOR SHARE",
+                task["id"], task["lease_token"])
+            if not held:
+                raise LeaseLost(f"fenced write rejected for {task['key']!r}: lease no longer held")
+            yield c
 
 
 async def charge(pool, run_id, counter: str, n: int = 1) -> bool:
@@ -95,11 +140,29 @@ async def dep_outputs(pool, task: dict) -> dict:
 
 async def housekeeping(pool, lease_seconds: int) -> None:
     """Crash recovery, deadline enforcement, failure cascade, run finalisation. Safe to run from every worker."""
-    stale = await pool.fetch(
-        "UPDATE tasks SET status='pending', locked_by=NULL, available_at=now() "
-        "WHERE status='running' AND locked_at < now() - make_interval(secs => $1) RETURNING id, run_id, key", lease_seconds)
-    for r in stale:
-        await emit(pool, r["run_id"], r["id"], "task_recovered", {"reason": "lease expired (worker presumed dead)"})
+    # Lease recovery. SKIP LOCKED: a task whose owner is inside a fenced write is left alone this tick (and
+    # recovery never blocks behind it). The token is revoked so the old owner's next write is rejected at once.
+    # A task that already used all its attempts is failed, not requeued, so a crash-on-start task cannot loop forever.
+    recovered = await pool.fetch(
+        """WITH stale AS (
+             SELECT id FROM tasks
+             WHERE status='running' AND COALESCE(heartbeat_at, locked_at) < now() - make_interval(secs => $1)
+             FOR UPDATE SKIP LOCKED)
+           UPDATE tasks t SET
+             status = CASE WHEN t.attempts >= t.max_attempts THEN 'failed' ELSE 'pending' END,
+             lease_token = NULL, locked_by = NULL, available_at = now(),
+             finished_at = CASE WHEN t.attempts >= t.max_attempts THEN now() ELSE t.finished_at END,
+             last_error = CASE WHEN t.attempts >= t.max_attempts
+                               THEN 'lease expired and max attempts exhausted' ELSE t.last_error END
+           FROM stale WHERE t.id = stale.id
+           RETURNING t.id, t.run_id, t.key, t.status, t.attempts""", lease_seconds)
+    for r in recovered:
+        if r["status"] == "failed":
+            await emit(pool, r["run_id"], r["id"], "task_failed",
+                       {"attempt": r["attempts"], "error": "lease expired and max attempts exhausted"})
+        else:
+            await emit(pool, r["run_id"], r["id"], "task_recovered",
+                       {"attempt": r["attempts"], "reason": "lease expired (worker presumed dead)"})
 
     late = await pool.fetch(
         "UPDATE runs SET status='failed', error='wall-clock budget exceeded', finished_at=now() "

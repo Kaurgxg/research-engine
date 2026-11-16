@@ -161,3 +161,22 @@ CREATE TABLE IF NOT EXISTS eval_results (
   metrics jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- ---------------------------------------------------------------------------------------------------------------
+-- Stage 1: lease ownership. Appended as a guarded migration so existing databases upgrade on startup.
+-- The DO block checks the catalog first, so an up-to-date database never takes ALTER TABLE's ACCESS EXCLUSIVE lock
+-- (which would queue behind running transactions and stall every worker at start-up).
+-- KNOWN LIMITATION: this file is re-executed on every start and has no version tracking. See README
+-- "Schema migrations" for what that cannot express and what to replace it with.
+-- ---------------------------------------------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'lease_token') THEN
+    ALTER TABLE tasks ADD COLUMN lease_token uuid;      -- fencing token: fresh per claim, NULL when not owned
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'heartbeat_at') THEN
+    ALTER TABLE tasks ADD COLUMN heartbeat_at timestamptz;   -- last proof of life from the owner
+  END IF;
+END $$;

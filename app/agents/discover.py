@@ -26,12 +26,13 @@ async def discover(ctx):
     await ctx.charge("searches")
     hits = fixtures.search(st["entity"], st["dimension"])
     ids = []
-    for h in hits:
-        stype, score = classify_source(h["url"])
-        sid = await ctx.pool.fetchval(
-            "INSERT INTO sources(run_id,url,domain,title,source_type,reliability) VALUES($1,$2,$3,$4,$5,$6) "
-            "ON CONFLICT (run_id,url) DO UPDATE SET title=EXCLUDED.title RETURNING id",   # idempotent on retry
-            ctx.run_id, h["url"], urlparse(h["url"]).hostname, h["title"], stype, score)
-        ids.append(str(sid))
+    async with ctx.fenced_tx() as c:     # all-or-nothing, and only while this attempt still owns the task
+        for h in hits:
+            stype, score = classify_source(h["url"])
+            sid = await c.fetchval(
+                "INSERT INTO sources(run_id,url,domain,title,source_type,reliability) VALUES($1,$2,$3,$4,$5,$6) "
+                "ON CONFLICT (run_id,url) DO UPDATE SET title=EXCLUDED.title RETURNING id",   # idempotent on retry
+                ctx.run_id, h["url"], urlparse(h["url"]).hostname, h["title"], stype, score)
+            ids.append(str(sid))
     await ctx.emit("sources_found", urls=[h["url"] for h in hits])
     return TaskResult(output={"source_ids": ids})

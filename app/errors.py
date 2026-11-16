@@ -16,3 +16,8 @@ class PermanentError(TaskError):
 
 class BudgetExceeded(PermanentError):
     """A run budget (LLM calls, searches, fetches) is exhausted."""
+
+
+class LeaseLost(TaskError):
+    """This worker no longer owns the task (its lease expired and the task was reclaimed or finished elsewhere).
+    Discard all work. Never retry or fail the task from here: the task now belongs to someone else."""

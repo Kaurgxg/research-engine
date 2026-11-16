@@ -26,5 +26,9 @@ class TaskContext:
             await self.emit("budget_exceeded", counter=counter)
             raise BudgetExceeded(f"run budget exhausted: {counter}")
 
+    def fenced_tx(self):
+        """Use for EVERY write of task-derived state. See queue.fenced_tx for the locking semantics."""
+        return queue.fenced_tx(self.pool, self.task)
+
     async def deps(self) -> dict:
         return await queue.dep_outputs(self.pool, self.task)
