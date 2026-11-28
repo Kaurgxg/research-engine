@@ -1,26 +1,33 @@
 # Research Engine
 
-An evidence-driven research workflow: **code controls execution, the LLM only does bounded, typed steps.**
-Every conclusion in the report traces to a verbatim quote in a stored source.
+Research Engine is a work-in-progress project for producing research reports readers can audit. The goal is to let someone ask a question, trace each factual claim back to a verbatim quote in a stored source, and see where sources disagree or the evidence is incomplete. Application code controls the workflow, retries, and budgets. The language model handles individual steps with structured inputs and outputs.
+
+## Project status
+
+The first milestone is working end to end with deterministic test data. You can submit a question, inspect the execution trace, and retrieve a cited report through the API.
+
+- **Built:** A PostgreSQL-backed task queue runs research branches in parallel, enforces budgets, and records task events and model calls. Worker heartbeats and task leases allow interrupted work to recover while preventing stale workers from committing results.
+- **Built:** The verification step checks quoted text against stored source chunks, the pipeline flags conflicting claims, and the report writer requires each drafted paragraph to cite valid claim IDs. The fixtures exercise both a source disagreement and a fabricated quote.
+- **In progress:** Search, fetching, and model responses in the default demo use fixtures. Gemini and Ollama adapters are present and still need live testing. Citation checks currently validate references to claims. Checking whether those claims support the paragraph's wording is on the roadmap.
+- **Up next:** Add live search and document retrieval, improve the disclosure of incomplete research, and evaluate claim accuracy and citation support on real questions. The detailed roadmap is below.
 
 ```
 POST /runs -> plan -> [discover -> ingest -> extract] x N (parallel)
                           -> analyze -> verify -> contradict -> write
 ```
 
-## Quickstart (free, offline)
+## Run the local demo
+
+From the repository root, start PostgreSQL and install the Python dependencies. The default settings use the local database and the deterministic fake model, so the demo needs no API key.
 
 ```bash
-docker compose up -d                       # Postgres 16 + pgvector
-pip install -r requirements.txt
-cp .env.example .env && export $(grep -v '^#' .env | xargs)
-
-python -m scripts.demo                     # one full run, prints the cited report
-uvicorn app.api:app --reload               # API with embedded workers
-pytest -q                                  # needs TEST_DATABASE_URL (see tests/test_skeleton.py)
+docker compose up -d db
+python -m pip install -r requirements.txt
+python -m scripts.demo
 ```
 
-API: `POST /runs`, `GET /runs/{id}`, `GET /runs/{id}/trace`, `GET /runs/{id}/report`.
+To explore the API, run `python -m uvicorn app.api:app --reload` and open [the interactive API docs](http://127.0.0.1:8000/docs).
+Use `POST /runs` to start a run, then check `GET /runs/{id}`, `GET /runs/{id}/trace`, and `GET /runs/{id}/report`.
 
 ## Design decisions
 
